@@ -5009,6 +5009,8 @@ function rgbToHex(c) {
     if (u.qflick) r.flick = true;
     if (u.qmic) r.mic = JSON.parse(JSON.stringify(u.qmic));
     if (u.qenv != null) r.env = u.qenv;
+    if (u.qbright != null) r.bright = u.qbright;
+    if (u.qalpha != null) r.alpha = u.qalpha;
     if (u.qlight) r.light = q3Clone(u.qlight);
     if (u.qspot) r.spot = q3Clone(u.qspot);
     if (u.qmat) r.mat = q3Clone(u.qmat);
@@ -5285,8 +5287,8 @@ function rgbToHex(c) {
     if (!o || !o.userData || !o.userData.qcanvas || !src) return;
     if (o.userData.qimageSrc === src && o.userData.qimage) { q3UiDraw(o); return; }
     var img = new Image(); img.crossOrigin = "anonymous"; o.userData.qimageSrc = src;
-    img.onload = function () { if (!o.userData || o.userData.qimageSrc !== src) return; o.userData.qimage = img; q3UiDraw(o); };
-    img.onerror = function () { q3Status("Could not load media: " + src, true); };
+    img.onload = function () { if (!o.userData || o.userData.qimageSrc !== src) return; delete o.userData.qmediaErr; o.userData.qimage = img; q3UiDraw(o); };
+    img.onerror = function () { o.userData.qmediaErr = src; console.warn("Could not load media: " + src + " (object: " + o.name + ")"); };   // listed under Ctrl+F > Errors
     img.src = src;
   }
   // A picture the 3D object can draw: an image, an MJPEG <img> or a playing <video>
@@ -5447,6 +5449,8 @@ function rgbToHex(c) {
     if (r.flick) u.qflick = true; else delete u.qflick;
     if (r.mic) u.qmic = JSON.parse(JSON.stringify(r.mic)); else delete u.qmic;
     if (r.env != null) u.qenv = r.env; else delete u.qenv;
+    if (r.bright != null) u.qbright = r.bright; else delete u.qbright;
+    if (r.alpha != null) u.qalpha = r.alpha; else delete u.qalpha;
     if (r.light) u.qlight = q3Clone(r.light); else delete u.qlight;
     if (r.spot) u.qspot = q3Clone(r.spot); else delete u.qspot;
     if (r.mat) u.qmat = q3Clone(r.mat); else delete u.qmat;
@@ -5499,6 +5503,12 @@ function rgbToHex(c) {
       var o = q3.objs[id];
       if (!seen[id] && o.parent) o.parent.remove(o);
     });
+    var ghosts = [];
+    q3.world.traverse(function (o) {
+      var id = o.userData.qid;
+      if (/^a\d+:/.test(id || "") && !o.userData.qhelper && q3.objs[id] !== o) ghosts.push(o);
+    });
+    ghosts.forEach(function (o) { if (o.parent) o.parent.remove(o); });
     q3ApplyLight(q3.world);   // children are attached now, so inherited materials can be resolved
     q3.world.traverse(function (o) { if (o.isSkinnedMesh) o.boundingSphere = o.boundingBox = null; });   // pose may have changed
   }
@@ -6041,9 +6051,16 @@ function rgbToHex(c) {
     return "";
   }
   function q3EnvRoomFor(m, room) {
-    if (room >= Q3_DARK_ENV) return room;
     var pol = q3DarkPolicyOf(m);
-    return pol === "always" || pol === "only" ? Q3_DARK_ENV : room;
+    if (pol === "always") return Math.max(room, Q3_DARK_ENV);   // shading; color is topped up in q3DarkTick
+    if (room >= Q3_DARK_ENV) return room;
+    if (pol === "only") return Q3_DARK_ENV;
+    // Own Env. intensity stays readable in a dim room, dark below "Dark below"
+    for (var p = m; p; p = p.parent) if (p.userData && p.userData.qenv != null) {
+      var lit = q3.amb == null ? 1 : q3.amb;
+      return Math.max(room, lit * Q3_DARK_ENV);
+    }
+    return room;
   }
   function q3ApplyEnv(root) {
     var me = q3; if (!me || !me.world) return;
@@ -6052,6 +6069,10 @@ function rgbToHex(c) {
       if (!c.isMesh || !c.material) return;
       var v, p = c;
       while (p) { if (p.userData && p.userData.qenv != null) { v = p.userData.qenv; break; } p = p.parent; }
+      if (v != null && !c.userData.qown && !c.userData.qhelper) {   // clone once: materials can be shared between meshes
+        c.material = Array.isArray(c.material) ? c.material.map(function (m) { return m.clone(); }) : c.material.clone();
+        c.userData.qown = true;
+      }
       [].concat(c.material).forEach(function (m) {
         if (!m || !("envMapIntensity" in m)) return;
         if (!m.userData.qEnv0) m.userData.qEnv0 = { map: m.envMap, i: m.envMapIntensity };
@@ -6071,9 +6092,9 @@ function rgbToHex(c) {
   function q3UpdateEnvRoom() {
     var me = q3;
     if (!me || !me.world) return;
-    var room = me.roomNow == null ? 1 : me.roomNow;
-    if (me.envRoomApplied != null && Math.abs(room - me.envRoomApplied) < .002) return;
-    me.envRoomApplied = room;
+    var room = me.roomNow == null ? 1 : me.roomNow, lit = me.amb == null ? 1 : me.amb;
+    if (me.envRoomApplied != null && Math.abs(room - me.envRoomApplied) < .002 && Math.abs(lit - (me.envLitApplied || 0)) < .002) return;
+    me.envRoomApplied = room; me.envLitApplied = lit;
     me.world.traverse(function (c) {
       if (!c.isMesh || !c.material) return;
       [].concat(c.material).forEach(function (m) {
@@ -6162,9 +6183,9 @@ function rgbToHex(c) {
   function q3DarkTick() {
     var me = q3, ids = Object.keys(me.darkNodes || {});
     if (!ids.length && !me.darkLayerActive) return;
-    var r = q3RoomCfg(), now = me.roomNow == null ? 1 : me.roomNow;
+    var r = q3RoomCfg(), now = me.lit == null ? 1 : me.lit;
     me.isDark = me.isDark ? now < r.thr + .03 : now < r.thr - .03;   // small hysteresis against flicker
-    var dk = Math.max(0, Math.min(1, 1 - now)), gate = me.run || me.previewDark;
+    var dk = Math.max(0, Math.min(1, 1 - (me.amb == null ? 1 : me.amb))), gate = me.run || me.previewDark;
     var active = false;
     // Resolve the nearest In the Dark setting for each mesh. This avoids parent/child
     // settings fighting each other and also covers imported models with nested nodes.
@@ -6193,21 +6214,22 @@ function rgbToHex(c) {
         [].concat(m.material || []).forEach(function (mt) { q3DarkRestoreMat(mt, mt && mt.userData && mt.userData.q0); });
         return;
       }
-      var l = null; p = m;
-      while (p && !l) { l = p.userData && p.userData.qlight; p = p.parent; }
-      if (l && l.glowI > 0) return;   // an explicit user Glow takes priority
+      var l = q3LightOf(m);
+      if (l && l.glowI >= 1) return;   // only a strong user Glow replaces this
       [].concat(m.material || []).forEach(function (mt) {
         var q0 = mt && mt.userData && mt.userData.q0;
         if (!q0 || !mt.emissive || !mt.color) return;
-        if ("envMapIntensity" in mt && me.scene.environment) { q3DarkRestoreMat(mt, q0); return; }   // environment light keeps the real look
         if (dk > .01) {
           mt.userData.qdarkOn = true;
-          mt.emissive.copy(mt.color); mt.emissiveIntensity = dk;
+          mt.emissive.copy(mt.color); mt.emissiveIntensity = dk * .5;
           if (mt.map && mt.emissiveMap !== mt.map) {
             if (!mt.userData.qdarkEm) { mt.userData.qdarkEm = true; mt.userData.qdarkEm0 = mt.emissiveMap || null; }
             mt.emissiveMap = mt.map; mt.needsUpdate = true;
           }
-        } else q3DarkRestoreMat(mt, q0);
+        } else if (mt.userData.qdarkOn) {
+          q3DarkRestoreMat(mt, q0);
+          if (l && l.glowI > 0) { mt.emissive.set(l.glow || "#ffffff"); mt.emissiveIntensity = l.glowI; }
+        }
       });
     });
     me.darkLayerActive = active;
@@ -6229,17 +6251,58 @@ function rgbToHex(c) {
     });
     me.uiDim = list;
   }
+  // 0..1: how much spot / point lights reach this mesh (range and cone only, no shadows)
+  function q3LampReach(m) {
+    var T = q3.T, pos = m.getWorldPosition(new T.Vector3()), best = 0;
+    q3Lights().forEach(function (o) {
+      var c = o.userData.qspot, L = o.userData.qspotL;
+      if (c.type === "all" || !L || !(L.intensity > 0)) return;
+      var from = L.getWorldPosition(new T.Vector3()), to = pos.clone().sub(from), dist = to.length();
+      if (c.range > 0 && dist > c.range * 1.5) return;
+      if (L.isSpotLight) {
+        var dir = L.target.getWorldPosition(new T.Vector3()).sub(from).normalize();
+        if (dist > 0 && dir.angleTo(to) > L.angle * 1.2) return;
+      }
+      best = Math.max(best, Math.min(1, L.intensity / c.power));
+    });
+    return best;
+  }
   function q3UiDimTick() {
-    var me = q3, r = q3RoomCfg(), now = me.roomNow == null ? 1 : me.roomNow;
-    var f = (me.run || me.previewDark) && r.level > 0 ? Math.max(0, Math.min(1, now / r.level)) : 1;   // the editor shows everything normally
+    var me = q3, f = me.amb == null ? 1 : me.amb;
     (me.uiDim || []).forEach(function (e) {
-      var k = e.follow ? f : 1;
+      var bright = 1, alpha = 1, live = null;
+      for (var p = e.m; p && p !== me.world; p = p.parent) {
+        var d = p.userData;
+        if (d.qbright != null && bright === 1) bright = d.qbright;
+        if (d.qalpha != null && alpha === 1) alpha = d.qalpha;
+        if (!live && d.qlive) live = p;
+      }
+      var k = (e.follow ? (f < 1 ? Math.max(f, q3LampReach(e.m)) : 1) : 1) * bright;
       [].concat(e.m.material).forEach(function (mt) {
         if (!mt || !mt.color) return;
-        var u = mt.userData;
-        if (k === 1 && !u.qUiOn) return;
-        if (!u.qUiBase) u.qUiBase = mt.color.clone();
-        mt.color.copy(u.qUiBase).multiplyScalar(k); u.qUiOn = k !== 1;
+        var u = mt.userData, plain = Math.abs(k - 1) < .001 && alpha === 1;
+        if (plain && !u.qUiDim) return;
+        // Rebuild from white so a cloned material can never stay black
+        mt.color.setRGB(1, 1, 1);
+        if (live && e.m.userData.qliveOrig) mt.color.lerp(new me.T.Color(q3ActiveColor(live)), .55);
+        mt.color.multiplyScalar(k);
+        mt.opacity = alpha;
+        u.qUiDim = !plain;   // boolean survives material.clone()
+      });
+    });
+  }
+  // Active-state glow follows the room light too (except "Always visible")
+  function q3LiveDimTick() {
+    var me = q3, f = me.amb == null ? 1 : me.amb;
+    Object.keys(me.liveNodes || {}).forEach(function (id) {
+      var o = me.liveNodes[id];
+      if (!o.userData.qlive) return;
+      var k = q3DarkPolicyOf(o) === "always" ? 1 : f, breath = o.userData.qon && o.userData.qon.style === "breath";
+      q3FxMeshes(o).forEach(function (mesh) {
+        (mesh.userData.qliveClones || []).forEach(function (m) {
+          // breath resets the intensity every frame, solid does not
+          if (m.emissive) m.emissiveIntensity = breath ? m.emissiveIntensity * k : .9 * k;
+        });
       });
     });
   }
@@ -6282,22 +6345,39 @@ function rgbToHex(c) {
       });
       if (allLv > 0) goal = Math.max(goal, r.level * allLv);
     }
+    // Run Test: every light switched off means pitch black (unless the Core drives the room level)
+    var lamps = q3Lights(), lampLv = 0;
+    lamps.forEach(function (o) {
+      var c = o.userData.qspot, L = o.userData.qspotL;
+      if (L && c.power) lampLv = Math.max(lampLv, Math.min(1, L.intensity / c.power));
+    });
+    if (me.run && me.roomPos == null && lamps.length && !lamps.some(function (o) { return q3RunLevel(o) > .01; })) goal = 0;
     me.roomNow = me.roomNow == null ? goal : me.roomNow + (goal - me.roomNow) * k;
     (me.baseLights || []).forEach(function (L) { L.intensity = L.userData.base * me.roomNow; });
     me.scene.environmentIntensity = .6 * me.roomNow;
     if (me.bgBase && me.scene.background && me.scene.background.isColor) {   // the backdrop dims with the room, so a dark room is not under a bright sky
-      me.scene.background.copy(me.bgBase).multiplyScalar(r.level > 0 ? Math.max(0, Math.min(1, me.roomNow / r.level)) : 1);
+      me.scene.background.copy(me.bgBase).multiplyScalar(r.level > 0 ? Math.max(0, Math.min(1, me.roomNow / r.level)) : me.amb);
     }
+    // Perceived light level 0..1: room level or any lit fixture (editor shows everything)
+    var room01 = Math.max(0, Math.min(1, r.level > 0 ? me.roomNow / r.level : me.roomNow));
+    me.lit = me.run || me.previewDark ? Math.max(room01, me.run ? lampLv : 0) : 1;
+    var ambLv = 0;
+    if (me.run) lamps.forEach(function (o) {
+      var c = o.userData.qspot, L = o.userData.qspotL;
+      if (c.type === "all" && L) ambLv = Math.max(ambLv, Math.min(1, L.intensity / c.power));
+    });
+    me.amb = me.run || me.previewDark ? Math.max(room01, ambLv) : 1;
     q3UpdateEnvRoom();
     q3DarkTick();
     q3UiDimTick();
+    q3LiveDimTick();
     var shadows = 0;
     Object.keys(me.spots || {}).forEach(function (id) {
       var o = me.spots[id], u = o.userData, c = u.qspot, L = u.qspotL;
       if (!c || !L || !q3Attached(o)) return;
       var lv = q3RunLevel(o);
       L.intensity += (c.power * lv - L.intensity) * k;
-      if (o.isMesh && o.material && o.material.emissive) { o.material.emissive.set(c.color); o.material.emissiveIntensity = c.power ? Math.min(1, L.intensity / c.power) : 0; }
+      if (c.power > 0 && o.isMesh && o.material && o.material.emissive) { o.material.emissive.set(c.color); o.material.emissiveIntensity = c.power ? Math.min(1, L.intensity / c.power) : 0; }
       var cast = !!L.isSpotLight && !!c.shadow && shadows < 4;   // texture units are limited on iPad / iPhone
       if (cast) shadows++;
       L.castShadow = cast;
@@ -6354,7 +6434,7 @@ function rgbToHex(c) {
   }
   function q3AddSpotlight() { q3AddFixture("spot"); }
   function q3Lights() {
-    return Object.keys(q3.spots || {}).map(function (id) { return q3.spots[id]; }).filter(function (o) { return o.userData.qspot && q3Attached(o); });
+    return Object.keys(q3.spots || {}).map(function (id) { return q3.spots[id]; }).filter(function (o) { return o.userData.qspot && o.userData.qspot.power > 0 && q3Attached(o); });
   }
   // Run Test switch without a Q-SYS binding: toggles the target lights in this browser only
   // A switch target list is comma separated: "*" = all lights, "@name" = a light group, anything else = an object id
@@ -6378,7 +6458,7 @@ function rgbToHex(c) {
   function q3SwitchToggle(sw) {
     var list = q3SwitchLights(sw);
     if (!list.length) { q3Status("This switch has no lights selected.", true); return; }
-    var on = !list.some(function (o) { return q3RunLevel(o) > .01; });   // any light on -> switch all off, otherwise all on
+    var on = !list.every(function (o) { return q3RunLevel(o) > .01; });   // all on -> off, otherwise turn everything on
     list.forEach(function (o) { o.userData.qrunOn = on; });
     q3Status((sw.name || "Light switch") + ": " + list.length + " light" + (list.length > 1 ? "s" : "") + (on ? " ON" : " OFF") + ". Click again to turn " + (on ? "off" : "on") + ".");
   }
@@ -6412,6 +6492,24 @@ function rgbToHex(c) {
     q3Status("Ungrouped " + gs.length + " group" + (gs.length > 1 ? "s" : ""));
   }
 
+  // Lighting overrides resolved per key: the nearest object that sets a key wins
+  function q3LightOf(m) {
+    var out = null;
+    for (var p = m; p; p = p.parent) {
+      var l = p.userData && p.userData.qlight;
+      if (!l) continue;
+      out = out || {};
+      for (var k in l) if (!(k in out)) out[k] = l[k];
+    }
+    return out;
+  }
+  // An edit on a parent replaces older values left on its children (lamps stay per node)
+  function q3ClearBelow(o, prop, key) {
+    o.traverse(function (c) {
+      if (c === o || !c.userData[prop]) return;
+      if (key) delete c.userData[prop][key]; else delete c.userData[prop];
+    });
+  }
   // Per-object material overrides and an optional point light
   function q3ApplyLight(root) {
     var me = q3; if (!me || !me.world) return;
@@ -6419,8 +6517,7 @@ function rgbToHex(c) {
       var u = c.userData;
       if (u.qid) q3SyncLamp(c);
       if (!c.isMesh || !c.material || u.qhelper || u.qkind === "ui" || u.qkind === "hotspot") return;
-      var l = null, p = c;
-      while (p && !l) { l = p.userData && p.userData.qlight; p = p.parent; }
+      var l = q3LightOf(c), p;
       var tx = null; p = c;
       while (p && !tx) { tx = p.userData && p.userData.qmat; p = p.parent; }
       var dk = false; p = c;
@@ -10308,6 +10405,7 @@ function rgbToHex(c) {
     if (!p || p.format !== Q3_FORMAT || !Array.isArray(p.records)) return Promise.reject(new Error("Not a Q-SYS Builder 3D project file."));
     q3Clear();
     me.spawn = null;
+    var token = me.loadToken = (me.loadToken || 0) + 1;
     var maxSeq = Number(p.seq) || 1, failed = [];
     p.records.forEach(function (r) { var m = /^[an](\d+)/.exec(r.id); if (m) maxSeq = Math.max(maxSeq, +m[1] + 1); });
     me.seq = maxSeq;
@@ -10321,14 +10419,16 @@ function rgbToHex(c) {
         ? get(1)
         : Promise.resolve(typeof a.data === "string" ? q3FromB64(a.data) : a.data);
       return job.then(function (buf) {
+        if (token !== me.loadToken) return;
         me.assets[a.id] = { id: a.id, name: a.name, buf: buf };
         return q3Parse(buf).then(function (gltf) {
+          if (token !== me.loadToken) return;
           me.clips[a.id] = gltf.animations || [];
           q3AssignIds(a.id, gltf.scene || gltf.scenes[0]);
         });
       }).catch(function (e) { failed.push(a.name + " (" + (e && e.message || e) + ")"); });
     })).then(function () {
-      if (q3 !== me) return;
+      if (q3 !== me || token !== me.loadToken) return;
       q3Apply(p.records);
       me.macros = Array.isArray(p.macros) ? q3Clone(p.macros) : []; me.macros.forEach(q3MacroNormalize); me.macroDraft = null; me.macroDirty = false;   // version 2 files have none
       me.theme = p.theme === "light" || p.theme === "dark" ? p.theme : ""; q3ApplyTheme();
@@ -10641,11 +10741,11 @@ function rgbToHex(c) {
         });
       }
       var lg = group("Lighting"), l0 = shape[0].userData.qlight || {};
-      function lset(k, v) { shape.forEach(function (o) { o.userData.qlight = o.userData.qlight || {}; o.userData.qlight[k] = v; q3ApplyLight(o); }); }
+      function lset(k, v) { shape.forEach(function (o) { q3ClearBelow(o, "qlight", k); o.userData.qlight = o.userData.qlight || {}; o.userData.qlight[k] = v; q3ApplyLight(o); }); }
       function lvals(k, d) { return shape.map(function (o) { var l = o.userData.qlight; return l && l[k] != null ? l[k] : d; }); }
-      var envNow = q3.scene && q3.scene.environmentIntensity != null ? q3.scene.environmentIntensity : .6;
+      var envNow = 1;
       var ev = list.map(function (o) { return o.userData.qenv != null ? o.userData.qenv : envNow; });
-      slider(lg, "Env. intensity", ev[0], 0, 4, .05, function (v) { list.forEach(function (o) { o.userData.qenv = v; q3ApplyEnv(o); }); }, differs(ev));
+      slider(lg, "Env. intensity", ev[0], 0, 4, .05, function (v) { list.forEach(function (o) { q3ClearBelow(o, "qenv"); o.userData.qenv = v; q3ApplyEnv(o); }); }, differs(ev));
       color(lg, "Tint", l0.tint || "#ffffff", function (v) { lset("tint", v); });
       color(lg, "Glow color", l0.glow || "#ffffff", function (v) { lset("glow", v); });
       [["Glow strength", "glowI", 0, 0, 5, .05], ["Roughness", "rough", .6, 0, 1, .01], ["Metalness", "metal", 0, 0, 1, .01], ["Opacity", "opacity", 1, 0, 1, .01]].forEach(function (d) {
@@ -10653,7 +10753,7 @@ function rgbToHex(c) {
         slider(lg, d[0], vals[0], d[3], d[4], d[5], function (v) { lset(d[1], v); }, differs(vals));
       });
       var lr = el("button", null, "Reset lighting"); lr.type = "button";
-      lr.onclick = function () { list.forEach(function (o) { delete o.userData.qlight; delete o.userData.qenv; q3ApplyLight(o); q3ApplyEnv(o); }); q3Commit(false); };
+      lr.onclick = function () { list.forEach(function (o) { q3ClearBelow(o, "qlight"); q3ClearBelow(o, "qenv"); delete o.userData.qlight; delete o.userData.qenv; q3ApplyLight(o); q3ApplyEnv(o); }); q3Commit(false); };
       lg.appendChild(lr);
       lg.appendChild(el("div", "qb3d-muted qb3d-hint", "Applies to the selected objects and their children. The first selected object's values are shown."));
     }
@@ -11341,7 +11441,7 @@ function rgbToHex(c) {
     var me2 = el("button", null, "Edit macros\u2026"); me2.type = "button"; me2.onclick = function () { q3MacroPanel(true); }; mg.appendChild(me2);
 
     var lg = group("Lighting"), lt = u.qlight || {};
-    function lset(k, v) { u.qlight = u.qlight || {}; u.qlight[k] = v; q3ApplyLight(o); }
+    function lset(k, v) { if (k.indexOf("lamp") !== 0) q3ClearBelow(o, "qlight", k); u.qlight = u.qlight || {}; u.qlight[k] = v; q3ApplyLight(o); }
     function slider(label, value, min, max, step, onInput) {
       var box = el("div", "qb3d-range"), head = el("div"), out = el("span", "qb3d-muted"), s = el("input");
       s.type = "range"; s.min = min; s.max = max; s.step = step; s.value = value;
@@ -11357,8 +11457,10 @@ function rgbToHex(c) {
       c.onchange = function () { q3Commit(false); };
       row(lg, label, c);
     }
-    var envNow = u.qenv != null ? u.qenv : (q3.scene && q3.scene.environmentIntensity != null ? q3.scene.environmentIntensity : .6);
-    slider("Env. intensity", envNow, 0, 4, .05, function (v) { u.qenv = v; q3ApplyEnv(o); });
+    if (u.qkind === "ui") {
+      slider("Brightness", u.qbright != null ? u.qbright : 1, .1, 1, .05, function (v) { u.qbright = v; });
+      slider("Opacity", u.qalpha != null ? u.qalpha : 1, .1, 1, .05, function (v) { u.qalpha = v; });
+    } else slider("Env. intensity", u.qenv != null ? u.qenv : 1, 0, 4, .05, function (v) { q3ClearBelow(o, "qenv"); u.qenv = v; q3ApplyEnv(o); q3.envRoomApplied = null; });
     if (u.qkind !== "ui" && u.qkind !== "hotspot") {
       color("Tint", lt.tint || "#ffffff", function (v) { lset("tint", v); });
       color("Glow color", lt.glow || "#ffffff", function (v) { lset("glow", v); });
@@ -11372,7 +11474,7 @@ function rgbToHex(c) {
     slider("Lamp range (m)", lt.lampR || 5, .5, 30, .5, function (v) { lset("lampR", v); });
     slider("Lamp height (m)", lt.lampY || 0, -3, 3, .05, function (v) { lset("lampY", v); });
     var lr = el("button", null, "Reset lighting"); lr.type = "button";
-    lr.onclick = function () { delete u.qlight; delete u.qenv; q3ApplyLight(o); q3ApplyEnv(o); q3Commit(false); q3BuildInspector(); };
+    lr.onclick = function () { q3ClearBelow(o, "qlight"); q3ClearBelow(o, "qenv"); delete u.qlight; delete u.qenv; delete u.qbright; delete u.qalpha; q3ApplyLight(o); q3ApplyEnv(o); q3Commit(false); q3BuildInspector(); };
     lg.appendChild(lr);
     lg.appendChild(el("div", "qb3d-muted qb3d-hint", "Applies to this object and its children."));
 
@@ -11447,7 +11549,7 @@ function rgbToHex(c) {
         if (!ext || f.size > 4 * 1048576) { q3Status("Use JPG, PNG or WebP up to 4 MB.", true); return; }
         q3Status("Uploading texture...");
         uploadAsset(f, f.type, ext).then(function (url) {
-          u.qmat = { map: url.replace(/^\//, ""), repeat: (u.qmat && u.qmat.repeat) || [1, 1] };
+          q3ClearBelow(o, "qmat"); u.qmat = { map: url.replace(/^\//, ""), repeat: (u.qmat && u.qmat.repeat) || [1, 1] };
           q3ApplyLight(o); q3Commit(false); q3BuildInspector(); q3Status("Texture applied");
         }).catch(function (e) { q3Status("Upload failed: " + e.message, true); });
       };
@@ -11565,6 +11667,81 @@ function rgbToHex(c) {
     q3ModSync(e);
   }
 
+  // ---------- search (Ctrl+F) ----------
+  // Problems of one object, as short messages
+  function q3Problems(o) {
+    var u = o.userData, d = u.qdisplay, out = [];
+    if (d && d.src && u.qmediaErr === d.src) out.push("Could not load media: " + d.src);
+    if (u.qmat && u.qmat.map && q3.texFail && q3.texFail[u.qmat.map]) out.push("Texture file not found: " + u.qmat.map);
+    if (u.qmacro && u.qmacro !== Q3_HOME_ID && !q3MacroById(u.qmacro)) out.push("Deleted macro: " + u.qmacro);
+    if (u.qsw && !q3SwitchLights(o).length) out.push("Switch has no lights");
+    return out;
+  }
+  function q3FindRows(filter, text) {
+    var words = text.toLowerCase().split(/\s+/).filter(Boolean), rows = [];
+    function add(title, info, run) {
+      var hay = (title + " " + info).toLowerCase();
+      if (words.every(function (w) { return hay.indexOf(w) >= 0; })) rows.push({ title: title, info: info, run: run });
+    }
+    Object.keys(q3.objs).forEach(function (id) {
+      var o = q3.objs[id], u = o.userData;
+      if (o === q3.world || !q3Attached(o)) return;
+      var err = q3Problems(o), mc = u.qmacro ? q3MacroById(u.qmacro) : null;
+      var light = !!(u.qsw || (u.qspot && u.qspot.power > 0));
+      if ((filter === "error" && !err.length) || (filter === "macro" && !u.qmacro) || (filter === "light" && !light)) return;
+      var info = [u.qsw ? "switch" : u.qspot ? "light" : u.qdisplay ? u.qdisplay.type : u.qkind || "model"];
+      if (u.qdisplay && u.qdisplay.label) info.push(u.qdisplay.label);
+      if (u.qbind && u.qbind.comp) info.push(u.qbind.comp + " / " + u.qbind.ctl);
+      if (u.qmacro) info.push("macro: " + (mc ? mc.name : u.qmacro));
+      add(o.name || id, info.concat(err).join(" | "), function () {
+        q3Select(o, true);
+        if (q3.run) q3Status((o.name || id) + " (exit Run Test to edit it)");
+      });
+    });
+    if (filter === "" || filter === "macro") q3.macros.forEach(function (m) {
+      add(m.name || m.id, "macro definition", function () { q3.macroSel = m.id; q3MacroPanel(true); q3MacroRender(); });
+    });
+    return rows;
+  }
+  function q3FindClose() {
+    if (q3 && q3.findBox) { q3.findBox.remove(); q3.findBox = null; }
+  }
+  function q3FindOpen() {
+    if (q3.findBox) { q3.findBox.querySelector("input").focus(); return; }
+    var box = el("div"), inp = el("input", "qb3d-find-in"), bar = el("div"), list = el("div"), filter = "";
+    box.style.cssText = "position:absolute;left:50%;top:60px;transform:translateX(-50%);width:min(480px,92%);z-index:50;background:#111c26;border:1px solid #304454;border-radius:8px;padding:8px;box-shadow:0 8px 24px #0008;color:#dce8f0";
+    inp.type = "text"; inp.placeholder = "Search name, type, control, macro (Esc: close)";
+    inp.style.cssText = "width:100%;padding:6px 8px;background:#1a2631;color:inherit;border:1px solid #304454;border-radius:5px";
+    bar.style.cssText = "display:flex;gap:4px;margin:6px 0";
+    list.style.cssText = "max-height:45vh;overflow:auto";
+    function render() {
+      var rows = q3FindRows(filter, inp.value);
+      list.textContent = "";
+      if (!rows.length) list.appendChild(el("div", "qb3d-muted", "No match"));
+      rows.slice(0, 200).forEach(function (r) {
+        var b = el("button"); b.type = "button";
+        b.style.cssText = "display:block;width:100%;text-align:left;margin-bottom:2px;overflow-wrap:anywhere";
+        b.appendChild(el("div", null, r.title)); b.appendChild(el("div", "qb3d-muted", r.info));
+        b.onclick = r.run; list.appendChild(b);
+      });
+    }
+    [["", "All"], ["error", "Errors"], ["macro", "Macros"], ["light", "Lights"]].forEach(function (f) {
+      var b = el("button", null, f[1]); b.type = "button";
+      b.onclick = function () {
+        filter = f[0];
+        Array.prototype.forEach.call(bar.children, function (c) { c.style.borderColor = c === b ? "#43c5ff" : ""; });
+        render();
+      };
+      if (!f[0]) b.style.borderColor = "#43c5ff";
+      bar.appendChild(b);
+    });
+    var x = el("button", null, "Close"); x.type = "button"; x.style.marginLeft = "auto"; x.onclick = q3FindClose; bar.appendChild(x);
+    inp.oninput = render;
+    box.appendChild(inp); box.appendChild(bar); box.appendChild(list);
+    q3.root.appendChild(box); q3.findBox = box;
+    render(); inp.focus();
+  }
+
   // ---------- keyboard ----------
   function q3Key(e) {
     if (!q3) return;
@@ -11583,6 +11760,13 @@ function rgbToHex(c) {
       if (/^(Key[WASD]|Arrow(Up|Down|Left|Right)|ShiftLeft|ShiftRight)$/.test(e.code)) { me.walk.keys[e.code] = true; e.preventDefault(); return; }
     }
     var mod = e.ctrlKey || e.metaKey, k = (e.key || "").toLowerCase();
+    if (tg === "INPUT" && t.classList.contains("qb3d-find-in") && (e.key === "Enter" || e.key === "Escape")) {
+      e.preventDefault();
+      if (e.key === "Escape") q3FindClose();
+      else { var hit = t.parentNode.lastChild.querySelector("button"); if (hit) hit.click(); }
+      return;
+    }
+    if (mod && k === "f" && !me.root.classList.contains("qb3d-runonly")) { e.preventDefault(); if (me.ready) q3FindOpen(); return; }
     if (tg === "INPUT" && (e.key === "Enter" || e.key === "Escape")) {
       if (e.key === "Escape" && (t.classList.contains("qb3d-rename") || t.classList.contains("qb3d-runin"))) t.dataset.cancel = "1";
       t.blur(); e.preventDefault(); return;
@@ -11667,7 +11851,7 @@ function rgbToHex(c) {
     tbtn("Open", function () { if (me.ready) prjIn.click(); }, "Open a 3D project file (.qb3d.json)");
     tbtn("Export", q3SaveFile, "Download the 3D project as a file (Ctrl+S). Also autosaved in this browser.");
     tbtn("Load from Core", function () { if (me.ready) q3LoadFromCore(); }, "Replace the editor scene with the one stored on the Core");
-    tbtn("Export ZIP", function () { if (me.ready) qbpExport(qbpSay3d, qbpScene3dOverride()); }, "Download the whole project as a ZIP: the scene open in this editor (with its models) plus the 2D layout, settings and assets stored on the Core. No Publish needed.");
+    tbtn("Export ZIP", function () { if (me.ready) qbpExport(qbpSay3d, qbpScene3dOverride(), "3D"); }, "Download the whole project as a ZIP: the scene open in this editor (with its models) plus the 2D layout, settings and assets stored on the Core. No Publish needed.");
     tbtn("Import ZIP", function () { zipIn3.click(); }, "Replace the whole project on the Core with a project ZIP");
     tgt.appendChild(el("span", "qb3d-sep qb3d-edit-only"));
     tbtn("Import 3D file", function () { if (me.ready) glbIn.click(); }, "Add a 3D file to the scene: .glb .gltf .obj .fbx .blueprint3d. For .obj / .gltf, the .mtl / .bin and texture images can be selected together; an .obj asks for them.");
@@ -12308,7 +12492,7 @@ function rgbToHex(c) {
   // say(message, isError) shows progress in the calling editor.
   // over (optional): the calling editor's current state, used instead of the stored copy:
   // { layout: Uint8Array, scene: Uint8Array, assets: [{ name, data: Uint8Array }] }.
-  async function qbpExport(say, over) {
+  async function qbpExport(say, over, tag) {   // tag: "2D" or "3D" = the editor the export was started from
     var i, items = [], failed = [], enc = new TextEncoder();
     if (qbpBusy) { say("Project ZIP: another export / import is running.", true); return; }
     qbpBusy = true;
@@ -12348,7 +12532,7 @@ function rgbToHex(c) {
       try { var vr = await fetch("version", { cache: "no-store", credentials: "same-origin" }); if (vr.ok) manifest.appVersion = (await vr.text()).trim(); } catch (e) {}
       var entries = [{ name: "manifest.json", data: enc.encode(JSON.stringify(manifest, null, 2)) }];
       items.forEach(function (it) { entries.push({ name: it.path, data: it.data }); });
-      var blob = qbpZipBuild(entries), fname = "QSYS-WebServer-Project_" + qbpStamp() + ".zip";
+      var blob = qbpZipBuild(entries), fname = "QSYS-WebServer-Project_" + (tag ? tag + "_" : "") + qbpStamp() + ".zip";
       var a = document.createElement("a"), u = URL.createObjectURL(blob);
       a.href = u; a.download = fname; document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(u); }, 60000);
@@ -12784,7 +12968,7 @@ function rgbToHex(c) {
     B("", "Export ZIP", function () {
       // The layout open in this editor (including unsaved changes), saved the same way as Save does
       var out = clone(compose(true)); out.page.freeLayout = true; out.order.components = orderFor(out);
-      qbpExport(qbpSay2d, { layout: new TextEncoder().encode(JSON.stringify(out)) });
+      qbpExport(qbpSay2d, { layout: new TextEncoder().encode(JSON.stringify(out)) }, "2D");
     }, "Download the whole project as a ZIP: the layout open in this editor (including unsaved changes) plus the 3D scene, settings and assets stored on the Core");
     bar.appendChild(el("span", "qb-capacity", "0 KB / 2 MB"));
     var saveBtn = B("qb-save", "Save", save, "Store the layout on the Core");
